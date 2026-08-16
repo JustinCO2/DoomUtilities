@@ -87,10 +87,22 @@ every delve is recorded and written to `.runelite/doom-utilities/<username>/`:
 | File | Contents |
 |---|---|
 | `splits-<ts>.txt` | one aligned row per delve: total and every phase, with ± vs the running average |
-| `summary-<ts>.txt` | run averages, per-delve vs the *final* average, 3t stats, and every hit taken |
+| `summary-<ts>.txt` | mean/median per phase and total, per-delve vs the *final* average, 3t stats, mean/median damage taken, and every hit |
 | `delves-<ts>.csv` | machine-readable per-delve aggregates |
 | `damage-<ts>.csv` | one row per hitsplat taken |
-| `unknown-damage-<ts>.txt` | context for any hit the attributor could not classify |
+| `unknown-damage-<ts>.txt` | quick human-readable context for any hit the attributor could not classify |
+| `auto-discovery-<ts>.tsv` | full raw event dump around that same hit — see below |
+
+`summary-<ts>.txt` is rewritten in full after every delve, so the median and mean are always
+current for the whole run, not just what has happened so far.
+
+**Auto-capture.** A rolling ~15 tick memory of every event (projectiles, graphics, animations,
+sounds, varbits, hitsplats) is kept in memory the whole time delve stats are on, at effectively
+no cost since nothing is written to disk. The moment a hit cannot be classified, that buffer is
+flushed to `auto-discovery-<ts>.tsv` and live capture continues for another ~10 ticks. This is
+how falling rocks, the beam cannon and larva leaks will eventually get identified, without
+leaving full discovery logging (and its line-per-tick files) on for an entire session. Turn it
+off under **Advanced → Auto-capture unknown damage** if you don't want it.
 
 Phases are **Start, Shield, Burrow, Post-burrow, Downtime**, appended as transitions are
 observed rather than assumed in a fixed order — the rotation can loop, and the boss frequently

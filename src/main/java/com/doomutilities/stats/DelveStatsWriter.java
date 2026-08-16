@@ -4,21 +4,19 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.EnumMap;
 import java.util.List;
+import java.util.Map;
 import javax.inject.Inject;
 import javax.inject.Singleton;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
-import net.runelite.api.Client;
-import net.runelite.api.Player;
-
-import static net.runelite.client.RuneLite.RUNELITE_DIR;
 
 /**
  * Appends one CSV row per delve, plus a summary block on request.
@@ -38,7 +36,7 @@ public class DelveStatsWriter
 	private static final DelvePhase[] PHASES = DelvePhase.values();
 	private static final DamageSource[] SOURCES = DamageSource.values();
 
-	private final Client client;
+	private final PlayerDirectory playerDirectory;
 
 	@Getter
 	private Path file;
@@ -46,13 +44,10 @@ public class DelveStatsWriter
 	private boolean headerWritten;
 	private boolean splitHeaderWritten;
 
-	/** Last player name seen while logged in, so a logout-time write still files correctly. */
-	private String knownUsername;
-
 	@Inject
-	DelveStatsWriter(Client client)
+	DelveStatsWriter(PlayerDirectory playerDirectory)
 	{
-		this.client = client;
+		this.playerDirectory = playerDirectory;
 	}
 
 	public void startNewFile()
@@ -62,16 +57,6 @@ public class DelveStatsWriter
 		splitHeaderWritten = false;
 	}
 
-	/** Called while logged in so the name is available later, including at logout. */
-	public void rememberUsername()
-	{
-		Player local = client.getLocalPlayer();
-		if (local != null && local.getName() != null && !local.getName().isEmpty())
-		{
-			knownUsername = local.getName().replaceAll("[^a-zA-Z0-9_-]", "_");
-		}
-	}
-
 	private Path ensureFile() throws IOException
 	{
 		if (file != null)
@@ -79,14 +64,8 @@ public class DelveStatsWriter
 			return file;
 		}
 
-		// Use the remembered name, not a live lookup. Logging out finalises the delve in progress
-		// and flushes it -- at which point getLocalPlayer() is already null, so a live lookup
-		// would file that run's first row under "unknown" and split it from the rest.
-		String username = knownUsername != null ? knownUsername : "unknown";
-
-		Path dir = Paths.get(RUNELITE_DIR.getPath(), "doom-utilities", username);
-		Files.createDirectories(dir);
-		file = dir.resolve("delves-" + LocalDateTime.now().format(FILE_STAMP) + ".csv");
+		file = playerDirectory.dir()
+			.resolve("delves-" + LocalDateTime.now().format(FILE_STAMP) + ".csv");
 		return file;
 	}
 
@@ -212,8 +191,6 @@ public class DelveStatsWriter
 			head.append(",hits_").append(source.getColumn());
 			head.append(",max_").append(source.getColumn());
 		}
-		head.append(",larva_leaks");
-
 		return head.toString();
 	}
 
@@ -247,8 +224,6 @@ public class DelveStatsWriter
 			row.append(',').append(record.hitsFrom(source));
 			row.append(',').append(record.maxHitFrom(source));
 		}
-		row.append(',').append(record.getLarvaLeaks());
-
 		return row.toString();
 	}
 
@@ -283,6 +258,13 @@ public class DelveStatsWriter
 		int[] phaseTicks = new int[PHASES.length];
 		int[] phaseCounts = new int[PHASES.length];
 
+		List<Integer> totalTicksSamples = new ArrayList<>();
+		Map<DelvePhase, List<Integer>> phaseTicksSamples = new EnumMap<>(DelvePhase.class);
+		for (DelvePhase phase : PHASES)
+		{
+			phaseTicksSamples.put(phase, new ArrayList<>());
+		}
+
 		for (DelveRecord record : records)
 		{
 			if (record.getOutcome() != DelveOutcome.KILLED)
@@ -296,11 +278,20 @@ public class DelveStatsWriter
 			int total = SplitFormatter.totalTicks(record);
 			totalTicks += total;
 			best = Math.min(best, total);
+			totalTicksSamples.add(total);
 
 			for (int i = 0; i < PHASES.length; i++)
 			{
-				phaseTicks[i] += record.ticksIn(PHASES[i]);
-				phaseCounts[i] += record.occurrencesOf(PHASES[i]);
+				// A phase that did not happen contributes neither time nor a sample: the mean and
+				// median both answer "when I get there, how long does it take", not "how long
+				// does it take across delves, treating skipped ones as instant".
+				int occurrences = record.occurrencesOf(PHASES[i]);
+				if (occurrences > 0)
+				{
+					phaseTicks[i] += record.ticksIn(PHASES[i]);
+					phaseCounts[i] += occurrences;
+					phaseTicksSamples.get(PHASES[i]).add(record.ticksIn(PHASES[i]));
+				}
 			}
 		}
 
@@ -312,19 +303,25 @@ public class DelveStatsWriter
 		StringBuilder out = new StringBuilder();
 		out.append("Doom Utilities - run summary\n");
 		out.append("completed delves : ").append(kills).append('\n');
-		out.append("mean total       : ").append(time(totalTicks / kills)).append('\n');
 		out.append("best total       : ").append(time(best)).append('\n');
 
+		out.append(String.format("%n  %-14s %-16s %-16s %s%n", "phase", "mean", "median", "n"));
+		out.append(String.format("  %-14s %-16s %-16s %d%n",
+			"total", time(totalTicks / (double) kills), time(median(totalTicksSamples)), kills));
 		for (int i = 0; i < PHASES.length; i++)
 		{
-			// Mean per occurrence, not per delve: a phase that did not happen should not drag
-			// its own average down. Post-burrow in particular is frequently skipped entirely.
-			// Mean per occurrence, not per delve: post-burrow in particular is frequently skipped
-			// entirely when the boss dies burrowed, and counting those as zero would sink it.
-			int occurrences = phaseCounts[i];
-			String mean = occurrences == 0 ? "-" : time(phaseTicks[i] / occurrences);
-			out.append(String.format("mean %-12s: %-9s (n=%d)%n",
-				PHASES[i].getColumn(), mean, occurrences));
+			List<Integer> samples = phaseTicksSamples.get(PHASES[i]);
+			if (samples.isEmpty())
+			{
+				out.append(String.format("  %-14s %-16s %-16s %d%n",
+					PHASES[i].getColumn(), "-", "-", 0));
+				continue;
+			}
+			out.append(String.format("  %-14s %-16s %-16s %d%n",
+				PHASES[i].getColumn(),
+				time(phaseTicks[i] / (double) phaseCounts[i]),
+				time(median(samples)),
+				phaseCounts[i]));
 		}
 
 		appendPerDelveSection(out, records, kills, totalTicks, phaseTicks, phaseCounts);
@@ -550,7 +547,20 @@ public class DelveStatsWriter
 
 		all.sort(Comparator.comparingInt(DamageInstance::getTick));
 
-		// Rollup first: this is the "where am I taking damage, and how often" view.
+		// Per delve, not per hit: "how much do I take in a typical delve" is a different question
+		// from "how big is a typical hit", and the per-source table below already answers the
+		// latter. Every delve counts, including deaths and zero-damage ones -- a clean delve is a
+		// real data point, not a gap.
+		List<Integer> takenPerDelve = new ArrayList<>();
+		for (DelveRecord record : records)
+		{
+			takenPerDelve.add(record.getDamageTaken());
+		}
+		double meanTaken = takenPerDelve.stream().mapToInt(Integer::intValue).average().orElse(0);
+		out.append(String.format("%ndamage taken per delve   mean %.1f   median %.1f   (n=%d)%n",
+			meanTaken, median(takenPerDelve), takenPerDelve.size()));
+
+		// Rollup by source: this is the "where am I taking damage, and how often" view.
 		out.append("\ndamage by source\n");
 		for (DamageSource source : SOURCES)
 		{
@@ -592,7 +602,28 @@ public class DelveStatsWriter
 
 	private static String time(int ticks)
 	{
+		return time((double) ticks);
+	}
+
+	private static String time(double ticks)
+	{
 		double seconds = ticks * TICK_SECONDS;
 		return String.format("%d:%05.2f", (int) (seconds / 60), seconds % 60);
+	}
+
+	/** Middle value of a list of tick counts. The average of the two middles on an even count. */
+	private static double median(List<Integer> values)
+	{
+		if (values.isEmpty())
+		{
+			return 0;
+		}
+
+		List<Integer> sorted = new ArrayList<>(values);
+		Collections.sort(sorted);
+		int n = sorted.size();
+		return n % 2 == 1
+			? sorted.get(n / 2)
+			: (sorted.get(n / 2 - 1) + sorted.get(n / 2)) / 2.0;
 	}
 }

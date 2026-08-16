@@ -31,6 +31,23 @@ tasks.withType(JavaCompile).configureEach {
 	options.release.set(11)
 }
 
+// Render the side panel offscreen to PNGs, so layout can be checked without launching the client:
+//   gradlew renderPanel
+// Optional -Prun=<path to a run-*.ndjson> and -Pout=<directory>.
+tasks.register('renderPanel', JavaExec) {
+	group = 'verification'
+	description = 'Render the side panel to PNGs for visual inspection'
+	classpath = sourceSets.test.runtimeClasspath
+	mainClass = 'com.doomutilities.panel.PanelRenderPreview'
+	args = [
+		project.findProperty('run') ?: '',
+		(project.findProperty('out') ?: "${buildDir}/panel-preview") + '/panel.png'
+	]
+	doFirst {
+		file(args[1]).parentFile.mkdirs()
+	}
+}
+
 // Launch RuneLite with this plugin loaded:  gradlew runClient
 tasks.register('runClient', JavaExec) {
 	group = 'application'

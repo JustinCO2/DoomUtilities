@@ -9,6 +9,8 @@ import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.Map;
 import javax.inject.Inject;
@@ -44,29 +46,53 @@ import net.runelite.client.eventbus.Subscribe;
 import static net.runelite.client.RuneLite.RUNELITE_DIR;
 
 /**
- * Records every candidate signal during a delve to a dedicated TSV file, so damage sources and
- * phase boundaries can be identified from real data rather than guessed at.
+ * Records candidate signals during a delve, so damage sources and phase boundaries can be
+ * identified from real data rather than guessed at.
  *
- * This writes no behaviour of its own -- it only observes. One recorded deep delve should be
- * enough to build the id tables the damage attributor needs.
+ * Two independent modes share the same event handlers:
+ *
+ * <ul>
+ * <li><b>Explicit</b> -- the user turned on "Discovery logging". Every event is written straight
+ * to disk, unconditionally, for as long as it stays on. This is the original behaviour.</li>
+ * <li><b>Passive auto-capture</b> -- always on by default. Every event is kept in a small rolling
+ * buffer (last {@link #RING_BEFORE_TICKS} ticks) in memory only, written nowhere. The moment
+ * {@link #triggerBurst} is called -- from an unattributed hit -- that buffer is flushed to a
+ * fresh file and live writing continues for {@link #BURST_AFTER_TICKS} more ticks. This is how
+ * rocks, the beam cannon and larva leaks get identified without leaving full logging (and its
+ * much larger files) on for an entire session.</li>
+ * </ul>
+ *
+ * The two modes are mutually exclusive: while explicit logging is on, it already captures
+ * everything, so triggers are a no-op.
  *
  * Format is one event per line: {@code tick <TAB> EVENT <TAB> key=value ...}
  */
 @Slf4j
 @Singleton
-class DiscoveryLogger
+public class DiscoveryLogger
 {
-	/** Deep delve region, from the Deep Delve Pacer plugin. */
-	private static final int DELVE_REGION_ID = 14180;
-
 	private static final DateTimeFormatter FILE_STAMP =
 		DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss");
 
+	/** How much history the passive ring buffer keeps, so a trigger has a "before" to flush. */
+	private static final int RING_BEFORE_TICKS = 15;
+
+	/** How long a burst keeps writing live after its most recent trigger, before closing. */
+	private static final int BURST_AFTER_TICKS = 10;
+
 	private final Client client;
 
-	private BufferedWriter writer;
-	private Path file;
-	private boolean writeFailed;
+	// ---- explicit mode: manually toggled, writes everything, unconditionally -----------------
+	private BufferedWriter explicitWriter;
+	private Path explicitFile;
+	private boolean explicitMode;
+	private boolean explicitWriteFailed;
+
+	// ---- passive mode: rolling buffer, flushed to a file only when triggered -----------------
+	private final Deque<BufferedLine> ring = new ArrayDeque<>();
+	private BufferedWriter burstWriter;
+	private Path burstFile;
+	private int burstUntilTick = -1;
 
 	/** Last seen value per varbit/varp, so we only record actual changes. */
 	private final Map<String, Integer> lastVarValues = new HashMap<>();
@@ -79,43 +105,64 @@ class DiscoveryLogger
 		this.client = client;
 	}
 
-	// ------------------------------------------------------------- file handling
-
 	Path getFile()
 	{
-		return file;
+		return explicitFile;
 	}
 
-	void open()
+	public Path getBurstFile()
 	{
-		close();
-		writeFailed = false;
-		ticksSinceStart = 0;
-		lastVarValues.clear();
+		return burstFile;
 	}
+
+	// -------------------------------------------------------------- explicit mode lifecycle
 
 	/**
-	 * The file is created on first write, not when logging is switched on.
-	 *
-	 * Enabling the plugin before logging in means there is no player name yet, which previously
-	 * dumped everything into an "unknown" folder. Deferring creation until the first recorded
-	 * event guarantees a name exists, since events are only recorded inside the delve.
+	 * Switches explicit (full, manual) logging on or off. Safe to call every time config changes;
+	 * it is a no-op if the mode has not actually changed.
 	 */
-	private boolean ensureOpen()
+	public void setExplicitMode(boolean enabled)
 	{
-		if (writer != null)
+		if (enabled == explicitMode)
+		{
+			return;
+		}
+
+		explicitMode = enabled;
+
+		if (enabled)
+		{
+			// Explicit logging captures everything itself, so a concurrent auto-capture burst
+			// would just be redundant. File opens lazily on first write, same as before.
+			closeBurst();
+			explicitWriteFailed = false;
+		}
+		else
+		{
+			closeExplicit();
+		}
+	}
+
+	/** Called on plugin shutdown, so neither file is left dangling. */
+	public void shutdown()
+	{
+		setExplicitMode(false);
+		closeBurst();
+	}
+
+	private boolean ensureExplicitOpen()
+	{
+		if (explicitWriter != null)
 		{
 			return true;
 		}
-		if (writeFailed)
+		if (explicitWriteFailed)
 		{
 			return false;
 		}
 
-		// Wait for a player name before creating anything. Widget, chat and game-state events all
-		// fire at the login screen, so deferring to the first write is not enough on its own --
-		// that is what put earlier logs in an "unknown" folder. Nothing before login is worth
-		// recording anyway.
+		// Wait for a player name before creating anything. Chat, widget and game-state events all
+		// fire at the login screen, so deferring to the first write is not enough on its own.
 		Player local = client.getLocalPlayer();
 		if (local == null || local.getName() == null || local.getName().isEmpty())
 		{
@@ -129,63 +176,199 @@ class DiscoveryLogger
 			Path dir = Paths.get(RUNELITE_DIR.getPath(), "doom-utilities", username);
 			Files.createDirectories(dir);
 
-			file = dir.resolve("discovery-" + LocalDateTime.now().format(FILE_STAMP) + ".tsv");
-			writer = Files.newBufferedWriter(file, StandardCharsets.UTF_8,
+			explicitFile = dir.resolve("discovery-" + LocalDateTime.now().format(FILE_STAMP) + ".tsv");
+			explicitWriter = Files.newBufferedWriter(explicitFile, StandardCharsets.UTF_8,
 				StandardOpenOption.CREATE, StandardOpenOption.APPEND);
 
-			writer.write("0\tMETA\trunelite=" + client.getRevision()
-				+ " region=" + DELVE_REGION_ID
+			explicitWriter.write("0\tMETA\trunelite=" + client.getRevision()
+				+ " region=" + DoomData.DELVE_REGION_ID
 				+ " note=tick<TAB>event<TAB>details");
-			writer.newLine();
+			explicitWriter.newLine();
 
-			log.info("Doom Utilities discovery log: {}", file);
+			log.info("Doom Utilities discovery log: {}", explicitFile);
 			return true;
 		}
 		catch (IOException e)
 		{
 			log.warn("Could not open discovery log", e);
-			writeFailed = true;
+			explicitWriteFailed = true;
 			return false;
 		}
 	}
 
-	void close()
+	private void closeExplicit()
 	{
-		if (writer != null)
+		if (explicitWriter != null)
 		{
 			try
 			{
-				writer.flush();
-				writer.close();
+				explicitWriter.flush();
+				explicitWriter.close();
 			}
 			catch (IOException ignored)
 			{
 				// Nothing useful to do on close failure.
 			}
-			writer = null;
+			explicitWriter = null;
 		}
 	}
 
-	private void write(String event, String details)
+	private void writeExplicit(String line)
 	{
-		if (!ensureOpen())
+		if (!ensureExplicitOpen())
 		{
 			return;
 		}
 
 		try
 		{
-			writer.write(ticksSinceStart + "\t" + event + "\t" + details);
-			writer.newLine();
+			explicitWriter.write(line);
+			explicitWriter.newLine();
 		}
 		catch (IOException e)
 		{
 			log.warn("Discovery log write failed, stopping", e);
-			writeFailed = true;
+			explicitWriteFailed = true;
 		}
 	}
 
-	// ------------------------------------------------------------------- helpers
+	// --------------------------------------------------------------- passive mode / bursts
+
+	/**
+	 * Flush the rolling buffer to a file and keep capturing live for a few more ticks.
+	 *
+	 * A no-op while explicit logging is on, since that already has everything. If a burst is
+	 * already active, this extends it rather than starting a new file -- a cluster of unknown
+	 * hits from the same mechanic lands in one file instead of being split across several.
+	 */
+	public void triggerBurst(String reason)
+	{
+		if (explicitMode)
+		{
+			return;
+		}
+
+		if (burstFile == null)
+		{
+			if (!openBurstFile())
+			{
+				return;
+			}
+			writeBurstRaw("META", "auto-capture triggered by: " + reason);
+			for (BufferedLine buffered : ring)
+			{
+				writeBurst(buffered.line);
+			}
+		}
+		else
+		{
+			writeBurstRaw("META", "re-triggered by: " + reason);
+		}
+
+		burstUntilTick = ticksSinceStart + BURST_AFTER_TICKS;
+	}
+
+	private boolean openBurstFile()
+	{
+		Player local = client.getLocalPlayer();
+		String username = local != null && local.getName() != null && !local.getName().isEmpty()
+			? local.getName().replaceAll("[^a-zA-Z0-9_-]", "_")
+			: "unknown";
+
+		try
+		{
+			Path dir = Paths.get(RUNELITE_DIR.getPath(), "doom-utilities", username);
+			Files.createDirectories(dir);
+
+			burstFile = dir.resolve("auto-discovery-" + LocalDateTime.now().format(FILE_STAMP) + ".tsv");
+			burstWriter = Files.newBufferedWriter(burstFile, StandardCharsets.UTF_8,
+				StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+
+			log.info("Doom Utilities: auto-captured unattributed damage -> {}", burstFile);
+			return true;
+		}
+		catch (IOException e)
+		{
+			log.warn("Could not open auto-discovery burst file", e);
+			burstFile = null;
+			return false;
+		}
+	}
+
+	private void closeBurst()
+	{
+		if (burstWriter != null)
+		{
+			try
+			{
+				burstWriter.flush();
+				burstWriter.close();
+			}
+			catch (IOException ignored)
+			{
+				// Nothing useful to do on close failure.
+			}
+			burstWriter = null;
+		}
+		burstFile = null;
+		burstUntilTick = -1;
+	}
+
+	private void writeBurstRaw(String event, String details)
+	{
+		writeBurst(ticksSinceStart + "\t" + event + "\t" + details);
+	}
+
+	private void writeBurst(String line)
+	{
+		if (burstWriter == null)
+		{
+			return;
+		}
+
+		try
+		{
+			burstWriter.write(line);
+			burstWriter.newLine();
+			// Bursts are short and rare, so flushing every line is cheap and means a crash
+			// mid-burst does not lose the very data it was capturing.
+			burstWriter.flush();
+		}
+		catch (IOException e)
+		{
+			log.warn("Auto-discovery burst write failed, closing it", e);
+			closeBurst();
+		}
+	}
+
+	private void pruneRing()
+	{
+		while (!ring.isEmpty() && ring.peekFirst().tick < ticksSinceStart - RING_BEFORE_TICKS)
+		{
+			ring.pollFirst();
+		}
+	}
+
+	// -------------------------------------------------------------------------- shared sink
+
+	private void write(String event, String details)
+	{
+		String line = ticksSinceStart + "\t" + event + "\t" + details;
+
+		if (explicitMode)
+		{
+			writeExplicit(line);
+			return;
+		}
+
+		ring.addLast(new BufferedLine(ticksSinceStart, line));
+		if (burstFile != null && ticksSinceStart <= burstUntilTick)
+		{
+			writeBurst(line);
+		}
+	}
+
+	// ------------------------------------------------------------------------------ helpers
 
 	private boolean inDelveRegion()
 	{
@@ -196,7 +379,7 @@ class DiscoveryLogger
 		}
 		for (int region : regions)
 		{
-			if (region == DELVE_REGION_ID)
+			if (region == DoomData.DELVE_REGION_ID)
 			{
 				return true;
 			}
@@ -238,12 +421,21 @@ class DiscoveryLogger
 		return local.getWorldLocation().distanceTo(point);
 	}
 
-	// -------------------------------------------------------------------- events
+	// -------------------------------------------------------------------------------- events
 
 	@Subscribe
 	public void onGameTick(GameTick event)
 	{
 		ticksSinceStart++;
+
+		if (!explicitMode)
+		{
+			pruneRing();
+			if (burstFile != null && ticksSinceStart > burstUntilTick)
+			{
+				closeBurst();
+			}
+		}
 
 		if (!inDelveRegion())
 		{
@@ -253,8 +445,6 @@ class DiscoveryLogger
 		Player local = client.getLocalPlayer();
 		if (local != null)
 		{
-			// A per-tick heartbeat. Player animation and position are how we will find the
-			// "player can act again" boundary after a descent.
 			write("TICK", "pos=" + pos(local.getWorldLocation())
 				+ " anim=" + local.getAnimation()
 				+ " pose=" + local.getPoseAnimation()
@@ -262,11 +452,11 @@ class DiscoveryLogger
 				+ " hp=" + client.getBoostedSkillLevel(net.runelite.api.Skill.HITPOINTS));
 		}
 
-		if (writer != null && !writeFailed)
+		if (explicitMode && explicitWriter != null && !explicitWriteFailed)
 		{
 			try
 			{
-				writer.flush();
+				explicitWriter.flush();
 			}
 			catch (IOException ignored)
 			{
@@ -524,5 +714,17 @@ class DiscoveryLogger
 	{
 		write("GAMESTATE", "state=" + event.getGameState()
 			+ " inDelveRegion=" + inDelveRegion());
+	}
+
+	private static final class BufferedLine
+	{
+		final int tick;
+		final String line;
+
+		BufferedLine(int tick, String line)
+		{
+			this.tick = tick;
+			this.line = line;
+		}
 	}
 }

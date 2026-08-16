@@ -35,4 +35,22 @@ public enum DelvePhase
 	{
 		return column;
 	}
+
+	/**
+	 * Parse a stored column name back to a phase.
+	 *
+	 * Falls back to DOWNTIME rather than throwing: an unreadable phase in one old row should cost
+	 * that row's precision, not the whole history the panel is trying to load.
+	 */
+	public static DelvePhase fromColumn(String column)
+	{
+		for (DelvePhase phase : values())
+		{
+			if (phase.column.equals(column))
+			{
+				return phase;
+			}
+		}
+		return DOWNTIME;
+	}
 }

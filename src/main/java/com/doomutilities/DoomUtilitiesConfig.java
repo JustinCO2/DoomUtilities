@@ -28,6 +28,13 @@ public interface DoomUtilitiesConfig extends Config
 	String delveStatsSection = "delveStatsSection";
 
 	@ConfigSection(
+		name = "Quality of life",
+		description = "Small visual tweaks with no effect on timing",
+		position = 2
+	)
+	String qualityOfLifeSection = "qualityOfLifeSection";
+
+	@ConfigSection(
 		name = "Advanced",
 		description = "Overrides and diagnostics",
 		position = 90,
@@ -209,6 +216,36 @@ public interface DoomUtilitiesConfig extends Config
 		return 3929;
 	}
 
+	@ConfigItem(
+		position = 5,
+		keyName = "showPanel",
+		name = "Side panel",
+		description = "Show the Doom Utilities panel: projected pace, where a run's time went, and "
+			+ "where its damage came from, delve by delve",
+		section = delveStatsSection
+	)
+	default boolean showPanel()
+	{
+		return true;
+	}
+
+	// ------------------------------------------------------------ quality of life
+
+	@ConfigItem(
+		position = 0,
+		keyName = "hideDelveTransitionFade",
+		name = "Hide delve transition fade",
+		description = "Skips the black fade-to-transparent overlay when descending to the next "
+			+ "delve -- the same trick the Tombs of Amascut plugin uses to hide the fade between "
+			+ "raid rooms. Purely visual: the underlying loading is unchanged, so this has no "
+			+ "effect on your recorded downtime, only on how the transition looks",
+		section = qualityOfLifeSection
+	)
+	default boolean hideDelveTransitionFade()
+	{
+		return false;
+	}
+
 	// ----------------------------------------------------------------- advanced
 
 	@ConfigItem(
@@ -231,12 +268,32 @@ public interface DoomUtilitiesConfig extends Config
 		description = "Record every projectile, graphic, animation, NPC, sound, varbit and "
 			+ "hitsplat seen inside the delve to a file, so damage sources and phase boundaries "
 			+ "can be identified from real data. Writes to "
-			+ ".runelite/doom-utilities/&lt;username&gt;/discovery-&lt;timestamp&gt;.tsv",
+			+ ".runelite/doom-utilities/&lt;username&gt;/discovery-&lt;timestamp&gt;.tsv. "
+			+ "Leave this off day-to-day -- 'Auto-capture unknown damage' below gets the same "
+			+ "detail passively, without a line-per-tick file for every delve",
 		section = advancedSection
 	)
 	default boolean discoveryLogging()
 	{
 		return false;
+	}
+
+	@ConfigItem(
+		position = 3,
+		keyName = "autoCaptureUnknownDamage",
+		name = "Auto-capture unknown damage",
+		description = "Keep a rolling ~15 tick memory of everything (projectiles, graphics, "
+			+ "animations, sounds, varbits, hitsplats...) even while discovery logging above is "
+			+ "off, and save it to a file the moment a hit cannot be classified -- rocks, the "
+			+ "beam cannon and larva leaks all land in that bucket today. Costs nothing when "
+			+ "nothing unknown happens: nothing is written to disk until triggered. "
+			+ "Requires 'Log delve stats' to be on, since that is what detects an unknown hit. "
+			+ "Writes to .runelite/doom-utilities/&lt;username&gt;/auto-discovery-&lt;timestamp&gt;.tsv",
+		section = advancedSection
+	)
+	default boolean autoCaptureUnknownDamage()
+	{
+		return true;
 	}
 
 	enum RenderStyle
@@ -245,4 +302,5 @@ public interface DoomUtilitiesConfig extends Config
 		TILE,
 		BOTH
 	}
+
 }

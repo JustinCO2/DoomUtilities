@@ -1,9 +1,13 @@
 package com.doomutilities;
 
+import com.doomutilities.panel.DoomUtilitiesPanel;
+import com.doomutilities.panel.PanelIcon;
 import com.doomutilities.stats.DelveOutcome;
 import com.doomutilities.stats.DelveRecord;
 import com.doomutilities.stats.DelveStatsTracker;
 import com.doomutilities.stats.DelveStatsWriter;
+import com.doomutilities.stats.DelveStore;
+import com.doomutilities.stats.PlayerDirectory;
 import com.doomutilities.stats.SplitFormatter;
 import com.google.inject.Provides;
 import java.awt.Color;
@@ -47,6 +51,8 @@ import net.runelite.client.events.ConfigChanged;
 import net.runelite.client.game.NpcUtil;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
+import net.runelite.client.ui.ClientToolbar;
+import net.runelite.client.ui.NavigationButton;
 import net.runelite.client.ui.overlay.OverlayManager;
 import net.runelite.client.util.ColorUtil;
 import net.runelite.client.util.Text;
@@ -121,10 +127,28 @@ public class DoomUtilitiesPlugin extends Plugin
 	private DelveStatsWriter delveStatsWriter;
 
 	@Inject
+	private DelveStore delveStore;
+
+	@Inject
+	private PlayerDirectory playerDirectory;
+
+	@Inject
+	private DoomUtilitiesPanel panel;
+
+	@Inject
+	private ClientToolbar clientToolbar;
+
+	@Inject
 	private ChatMessageManager chatMessageManager;
+
+	@Inject
+	private FadeTransitionHider fadeTransitionHider;
+
+	private NavigationButton navigationButton;
 
 	private boolean discoveryRegistered;
 	private boolean delveStatsRegistered;
+	private boolean fadeHiderRegistered;
 
 	/** Tracks region transitions so leaving the delve can finalise the run exactly once. */
 	private boolean wasInDelveRegion;
@@ -152,6 +176,8 @@ public class DoomUtilitiesPlugin extends Plugin
 		overlayManager.add(overlay);
 		syncDiscoveryLogging();
 		syncDelveStats();
+		syncFadeTransitionHider();
+		syncPanel();
 
 		clientThread.invokeLater(() ->
 		{
@@ -168,11 +194,22 @@ public class DoomUtilitiesPlugin extends Plugin
 	protected void shutDown()
 	{
 		overlayManager.remove(overlay);
-		setDiscoveryLogging(false);
+		if (discoveryRegistered)
+		{
+			eventBus.unregister(discoveryLogger);
+			discoveryRegistered = false;
+		}
+		discoveryLogger.shutdown();
+		if (fadeHiderRegistered)
+		{
+			eventBus.unregister(fadeTransitionHider);
+			fadeHiderRegistered = false;
+		}
 		// Close out the in-progress delve first, or the last one of the session is lost.
 		delveStats.finishCurrentIfAny();
 		flushDelveStats(true);
 		setDelveStats(false);
+		setPanel(false);
 		tracked.clear();
 		estimator.reset();
 		delveTracker.reset();
@@ -190,10 +227,14 @@ public class DoomUtilitiesPlugin extends Plugin
 		switch (event.getKey())
 		{
 			case "discoveryLogging":
+			case "autoCaptureUnknownDamage":
 				syncDiscoveryLogging();
 				break;
 			case "delveStatsEnabled":
 				syncDelveStats();
+				// Auto-capture is gated on delve stats being on too, since that is what detects
+				// an unknown hit in the first place.
+				syncDiscoveryLogging();
 				break;
 			case "perfectSoundId":
 				previewSound(config.perfectSoundId());
@@ -201,7 +242,62 @@ public class DoomUtilitiesPlugin extends Plugin
 			case "greatSoundId":
 				previewSound(config.greatSoundId());
 				break;
+			case "hideDelveTransitionFade":
+				syncFadeTransitionHider();
+				break;
+			case "showPanel":
+				syncPanel();
+				break;
 		}
+	}
+
+	private void syncPanel()
+	{
+		setPanel(config.showPanel());
+	}
+
+	private void setPanel(boolean enabled)
+	{
+		if (enabled == (navigationButton != null))
+		{
+			return;
+		}
+
+		if (enabled)
+		{
+			navigationButton = NavigationButton.builder()
+				.tooltip("Doom Utilities")
+				.icon(PanelIcon.create())
+				.priority(6)
+				.panel(panel)
+				.build();
+			clientToolbar.addNavigation(navigationButton);
+			panel.reload();
+		}
+		else
+		{
+			clientToolbar.removeNavigation(navigationButton);
+			navigationButton = null;
+		}
+	}
+
+	private void syncFadeTransitionHider()
+	{
+		boolean enabled = config.hideDelveTransitionFade();
+		if (enabled == fadeHiderRegistered)
+		{
+			return;
+		}
+
+		if (enabled)
+		{
+			eventBus.register(fadeTransitionHider);
+		}
+		else
+		{
+			eventBus.unregister(fadeTransitionHider);
+		}
+		fadeHiderRegistered = enabled;
 	}
 
 	/**
@@ -309,6 +405,12 @@ public class DoomUtilitiesPlugin extends Plugin
 			// logging them would put meaningless rows next to real ones.
 			delveStatsWriter.appendDamage(record);
 
+			// The canonical store keeps every delve, outcome included. Filtering happens at read
+			// time, where a pace calculation can exclude a death while a damage view still shows
+			// it -- a distinction that is impossible to recover once the row is dropped on write.
+			delveStore.append(record);
+			wroteAny = true;
+
 			if (record.getOutcome() != DelveOutcome.KILLED)
 			{
 				continue;
@@ -316,7 +418,6 @@ public class DoomUtilitiesPlugin extends Plugin
 
 			delveStatsWriter.append(record);
 			delveStatsWriter.appendSplit(record, records);
-			wroteAny = true;
 
 			if (config.chatSplits())
 			{
@@ -336,38 +437,39 @@ public class DoomUtilitiesPlugin extends Plugin
 		{
 			delveStatsWriter.writeSummary(records);
 		}
-	}
 
-	private void syncDiscoveryLogging()
-	{
-		setDiscoveryLogging(config.discoveryLogging());
+		// The panel reads from disk, so it only needs waking when disk changed.
+		if (wroteAny && navigationButton != null)
+		{
+			panel.reload();
+		}
 	}
 
 	/**
-	 * Discovery logging is a separate event subscriber so it can be attached and detached without
-	 * leaving its per-event cost in place when it is off.
+	 * Discovery logging has two independent reasons to be registered on the event bus: the user
+	 * explicitly turned it on, or passive auto-capture is armed and waiting for an unknown hit.
+	 * Either one needs the subscriber attached; neither needs it when both are off.
 	 */
-	private void setDiscoveryLogging(boolean enabled)
+	private void syncDiscoveryLogging()
 	{
-		if (enabled == discoveryRegistered)
+		boolean explicit = config.discoveryLogging();
+		boolean autoCapture = config.autoCaptureUnknownDamage() && config.delveStatsEnabled();
+		boolean shouldRegister = explicit || autoCapture;
+
+		if (shouldRegister != discoveryRegistered)
 		{
-			return;
+			if (shouldRegister)
+			{
+				eventBus.register(discoveryLogger);
+			}
+			else
+			{
+				eventBus.unregister(discoveryLogger);
+			}
+			discoveryRegistered = shouldRegister;
 		}
 
-		if (enabled)
-		{
-			discoveryLogger.open();
-			eventBus.register(discoveryLogger);
-			discoveryRegistered = true;
-			log.info("Doom Utilities: discovery logging ON -> {}", discoveryLogger.getFile());
-		}
-		else
-		{
-			eventBus.unregister(discoveryLogger);
-			discoveryLogger.close();
-			discoveryRegistered = false;
-			log.info("Doom Utilities: discovery logging OFF");
-		}
+		discoveryLogger.setExplicitMode(explicit);
 	}
 
 	// ------------------------------------------------------------- npc tracking
@@ -673,7 +775,12 @@ public class DoomUtilitiesPlugin extends Plugin
 	public void onGameTick(GameTick event)
 	{
 		// Capture the name while it is still available; the logout flush happens after it is gone.
-		delveStatsWriter.rememberUsername();
+		// The first time it resolves is also the first time the player's stored runs can be found
+		// at all, so that is when the panel gets told to look again.
+		if (playerDirectory.remember() && navigationButton != null)
+		{
+			panel.reload();
+		}
 
 		// Leaving the delve area ends the run: close out anything in progress and finalise the
 		// summary, so it survives however the session actually ends.

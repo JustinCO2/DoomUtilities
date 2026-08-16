@@ -1,8 +1,13 @@
 package com.doomutilities.stats;
 
+import com.doomutilities.DiscoveryLogger;
 import com.doomutilities.DoomData;
 import com.doomutilities.DoomUtilitiesConfig;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -16,6 +21,7 @@ import net.runelite.api.Actor;
 import net.runelite.api.ActorSpotAnim;
 import net.runelite.api.Client;
 import net.runelite.api.EquipmentInventorySlot;
+import net.runelite.api.GameState;
 import net.runelite.api.HitsplatID;
 import net.runelite.api.Item;
 import net.runelite.api.ItemContainer;
@@ -27,7 +33,9 @@ import net.runelite.api.gameval.InventoryID;
 import net.runelite.api.events.ActorDeath;
 import net.runelite.api.events.AnimationChanged;
 import net.runelite.api.events.ChatMessage;
+import net.runelite.api.events.GameStateChanged;
 import net.runelite.api.events.GameTick;
+import net.runelite.api.events.GraphicChanged;
 import net.runelite.api.events.GraphicsObjectCreated;
 import net.runelite.api.events.HitsplatApplied;
 import net.runelite.api.events.NpcChanged;
@@ -62,11 +70,15 @@ public class DelveStatsTracker
 
 	private static final String PLAYER_DEATH_MESSAGE = "Oh dear, you are dead!";
 
+	private static final DateTimeFormatter RUN_ID_FORMAT =
+		DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss");
+
 	/** If the boss spawn is somehow missed, start anyway rather than dropping the delve. */
 	private static final int PENDING_START_TIMEOUT_TICKS = 25;
 
 	private final Client client;
 	private final DoomUtilitiesConfig config;
+	private final DiscoveryLogger discoveryLogger;
 
 	@Getter
 	private final List<DelveRecord> completed = new ArrayList<>();
@@ -74,8 +86,17 @@ public class DelveStatsTracker
 	@Getter
 	private DelveRecord current;
 
-	/** Landing tick -> number of projectiles arriving at the player then, consumed on claim. */
-	private final Map<Integer, Integer> incomingProjectiles = new HashMap<>();
+	/**
+	 * Landing tick -> ids of the projectiles arriving at the player then, consumed on claim.
+	 *
+	 * Ids rather than a bare count, so a hit can record which projectile caused it. The boss has
+	 * several and they are not interchangeable -- collapsing them into one bucket is what makes a
+	 * 99 from the beam indistinguishable from an ordinary shot rolling high.
+	 */
+	private final Map<Integer, Deque<Integer>> incomingProjectiles = new HashMap<>();
+
+	/** Id claimed by the hit currently being classified, or -1. Read straight after classify(). */
+	private int claimedProjectileId = -1;
 
 	/** Set on the tick a divine potion is drunk; its self-damage lands the same tick. */
 	private int divineDrinkTick = -1;
@@ -84,12 +105,89 @@ public class DelveStatsTracker
 	private int pendingLevel = -1;
 	private int pendingLevelTick = -1;
 
+	/**
+	 * Run identity.
+	 *
+	 * A session file routinely holds several runs, and every one of them starts counting from
+	 * delve 1 again -- so the delve level is not an identifier and a boundary has to be detected
+	 * rather than assumed. The rule is simply that a level which does not increase begins a new
+	 * run, which handles both a death sending you back to 1 and a fresh descent mid-session.
+	 */
+	@Getter
+	private String runId = "";
+
+	private int runStartTick = -1;
+
+	private int delveIndexInRun;
+
+	private int lastLevel = -1;
+
+	/**
+	 * Last tick an attack animation was seen, used to judge whether a consume was tick-eaten.
+	 *
+	 * A lower bound rather than a certainty: tick-eating suppresses the attack animation in favour
+	 * of the consume one, so an attack that happened alongside a consume can go unseen here. That
+	 * is why {@link RecoveryEvent} stores the observation and derives the cost, instead of storing
+	 * a cost that would be quietly wrong.
+	 */
+	private int lastAttackAnimTick = -1;
+
+	/**
+	 * Ticks since login, counted here rather than read from the client.
+	 *
+	 * {@code Client::getTickCount} counts from client start, not from login, and the six-hour
+	 * logout the projection is bounded by counts from login. Tracked with our own counter for the
+	 * same reason the established pacer does: it is the only way to get the number the game's
+	 * logout timer actually uses.
+	 *
+	 * Stays -1 until a login is observed. Enabling the plugin mid-session means we genuinely do
+	 * not know when login was, and a guess here becomes a confidently wrong projection.
+	 */
+	private int ticksSinceLogin = -1;
+
+	/**
+	 * Ticks since login when the previous delve completed -- delve 8's completion for the first
+	 * deep delve. The baseline each deep delve's pace cost is measured from.
+	 */
+	private int previousCompletionTick = -1;
+
+	/**
+	 * Ticks since login when this run's first deep wave started, or -1.
+	 *
+	 * Captured once per run and stamped on every delve in it, so any single stored line is enough
+	 * to know what the run cost to reach.
+	 */
+	private int rampUpLoginTick = -1;
+
 	/** How far back the sniffer looks when describing an unidentified hit. */
 	private static final int CONTEXT_WINDOW_TICKS = 5;
 
 	/** Ground hazards telegraph well before they land, so graphics need a longer memory. */
 	private static final int GFX_CONTEXT_WINDOW_TICKS = 12;
-	private static final int GFX_CONTEXT_RADIUS = 3;
+
+	/**
+	 * How far out graphics objects are still worth recording.
+	 *
+	 * Was 3, which is why every unknown-damage report so far has an empty {@code gfxNearMe} list
+	 * and falling rocks remain unidentified. A hazard that lands on you spawns its graphic on your
+	 * tile, but one that telegraphs may place it slightly off, and the distance is logged anyway --
+	 * so a wider net costs a few extra lines and is the difference between having the signature and
+	 * not.
+	 */
+	private static final int GFX_CONTEXT_RADIUS = 10;
+
+	/**
+	 * Damage worth capturing full context for even when it was successfully classified.
+	 *
+	 * Set above anything venom or a larva can do, so it fires only for the boss's own big hits.
+	 */
+	private static final int HEAVY_HIT_THRESHOLD = 40;
+
+	/** Player spot-anim when a larva reaches the Doom's centre; see {@link DamageSource#LARVA}. */
+	private static final int LARVA_REACH_GRAPHIC = 3426;
+
+	/** Tick the larva-reach graphic was last seen on the player. */
+	private int larvaGraphicTick = -1;
 
 	/** Attack-animation state for 3t bow detection. */
 	private int lastOpenerTick = -1;
@@ -112,10 +210,11 @@ public class DelveStatsTracker
 	private final List<String> unknownDamageReports = new ArrayList<>();
 
 	@Inject
-	DelveStatsTracker(Client client, DoomUtilitiesConfig config)
+	DelveStatsTracker(Client client, DoomUtilitiesConfig config, DiscoveryLogger discoveryLogger)
 	{
 		this.client = client;
 		this.config = config;
+		this.discoveryLogger = discoveryLogger;
 	}
 
 	public void reset()
@@ -126,9 +225,15 @@ public class DelveStatsTracker
 		divineDrinkTick = -1;
 		pendingLevel = -1;
 		pendingLevelTick = -1;
+		larvaGraphicTick = -1;
 		lastOpenerTick = -1;
 		lastOpenerWeapon = ThreeTickWeapon.OTHER;
 		lastBlowpipeTick = -1;
+		lastAttackAnimTick = -1;
+		runId = "";
+		runStartTick = -1;
+		delveIndexInRun = 0;
+		lastLevel = -1;
 		recentProjectiles.clear();
 		recentGraphics.clear();
 		unknownDamageReports.clear();
@@ -165,11 +270,7 @@ public class DelveStatsTracker
 		Matcher complete = DELVE_COMPLETE.matcher(message);
 		if (complete.find())
 		{
-			// The game reports its own duration; keep it as an independent check on our ticks.
-			if (current != null)
-			{
-				current.setReportedDuration(complete.group(3));
-			}
+			onDelveCompleted(complete);
 			return;
 		}
 
@@ -180,6 +281,62 @@ public class DelveStatsTracker
 			// keeps running until it closes.
 			pendingLevel = levelOf(start.group(1), start.group(2));
 			pendingLevelTick = tick();
+		}
+	}
+
+	/**
+	 * A delve finished, which is where the pace clock ticks over.
+	 *
+	 * Every deep delve's pace cost is the gap between its completion message and the previous one,
+	 * with delve 8's completion anchoring the first. That boundary is not the same as the one the
+	 * phase timings use -- those run boss-spawn to boss-spawn -- and the difference is deliberate:
+	 * this reproduces the established pacer's arithmetic exactly so the two projections agree,
+	 * while the phase model keeps the boundary that makes segment durations meaningful.
+	 */
+	private void onDelveCompleted(Matcher complete)
+	{
+		boolean deep = complete.group(2) != null;
+
+		if (!deep)
+		{
+			// Delve 8 is the anchor the first deep delve is measured from. Shallower completions
+			// carry no pace meaning, but they do keep the baseline current.
+			previousCompletionTick = ticksSinceLogin;
+			return;
+		}
+
+		if (current != null)
+		{
+			// The game reports its own duration; keep it as an independent check on our ticks.
+			current.setReportedDuration(complete.group(3));
+			current.setLoginCompletionTick(ticksSinceLogin);
+			if (ticksSinceLogin >= 0 && previousCompletionTick >= 0)
+			{
+				current.setPacerTicks(ticksSinceLogin - previousCompletionTick);
+			}
+		}
+
+		previousCompletionTick = ticksSinceLogin;
+	}
+
+	/**
+	 * Login resets the pace clock, because the six-hour logout does.
+	 *
+	 * Anchoring here rather than at the first delve is the whole point: time spent banking,
+	 * travelling and clearing delves 1-8 is time already spent against the logout, and a
+	 * projection that ignores it reports more remaining time than the player actually has.
+	 */
+	@Subscribe
+	public void onGameStateChanged(GameStateChanged event)
+	{
+		if (event.getGameState() == GameState.LOGGED_IN && ticksSinceLogin < 0)
+		{
+			ticksSinceLogin = 1;
+		}
+		else if (event.getGameState() == GameState.LOGIN_SCREEN)
+		{
+			ticksSinceLogin = -1;
+			previousCompletionTick = -1;
 		}
 	}
 
@@ -242,6 +399,14 @@ public class DelveStatsTracker
 			finishCurrent();
 		}
 
+		// Run boundaries are decided before the deep-delve filter below, so a run that starts at
+		// delve 1 is still recognised as a new run by the time its first deep delve arrives.
+		if (lastLevel < 0 || level <= lastLevel)
+		{
+			beginRun(now);
+		}
+		lastLevel = level;
+
 		// Deep delves only. Levels 1-8 are a warm-up with a genuinely different phase profile --
 		// the boss does not even shield below 3 or burrow below 5 -- so recording them would mix
 		// two different things in one dataset for no benefit.
@@ -251,8 +416,28 @@ public class DelveStatsTracker
 			return;
 		}
 
+		// The first deep wave of a run fixes its ramp-up: everything since login went into
+		// reaching this point. Read at the start of wave 9, not at its completion, so the wave's
+		// own duration is not folded into the cost of getting there.
+		if (level == DelveRecord.FIRST_DEEP_DELVE && delveIndexInRun == 0)
+		{
+			rampUpLoginTick = ticksSinceLogin;
+		}
+
 		current = new DelveRecord(level, now);
+		current.setRunId(runId);
+		current.setRampUpLoginTick(rampUpLoginTick);
+		current.setDelveIndex(++delveIndexInRun);
+		current.setSessionElapsed(runStartTick < 0 ? 0 : now - runStartTick);
 		current.openSegment(DelvePhase.START, now);
+	}
+
+	private void beginRun(int startTick)
+	{
+		runId = LocalDateTime.now().format(RUN_ID_FORMAT);
+		runStartTick = startTick;
+		delveIndexInRun = 0;
+		rampUpLoginTick = -1;
 	}
 
 	private void finishCurrent()
@@ -339,7 +524,9 @@ public class DelveStatsTracker
 		}
 
 		int landsOn = tick() + (projectile.getRemainingCycles() / 30);
-		incomingProjectiles.merge(landsOn, 1, Integer::sum);
+		incomingProjectiles
+			.computeIfAbsent(landsOn, key -> new ArrayDeque<>())
+			.add(projectile.getId());
 		recentProjectiles.add(new int[]{tick(), projectile.getId(), landsOn});
 	}
 
@@ -373,8 +560,21 @@ public class DelveStatsTracker
 
 		int now = tick();
 
+		// Food and potions share this animation, and both cost the same thing -- time. Recorded
+		// with whether an attack was seen the same tick, since that is what decides whether the
+		// consume was free, and that question is still open.
+		if (animation == ThreeTickConstants.DRINK_ANIM)
+		{
+			if (current != null)
+			{
+				current.addRecovery(now, lastAttackAnimTick == now);
+			}
+			return;
+		}
+
 		if (animation == ThreeTickConstants.BLOWPIPE_ANIM)
 		{
+			lastAttackAnimTick = now;
 			// Only meaningful once something has opened a chain.
 			if (lastOpenerTick > 0)
 			{
@@ -385,6 +585,7 @@ public class DelveStatsTracker
 
 		if (animation == ThreeTickConstants.BOW_ANIM)
 		{
+			lastAttackAnimTick = now;
 			boolean closesChain = lastBlowpipeTick > 0
 				&& lastOpenerTick > 0
 				&& now - lastBlowpipeTick <= ThreeTickConstants.MAX_FOLLOWUP_TICKS;
@@ -418,9 +619,11 @@ public class DelveStatsTracker
 		// A scythe or noxious halberd swing opens a chain too. Identified by the equipped weapon
 		// rather than its animation id, which is not reliably known -- and a spurious opener is
 		// harmless, since it only counts if a blowpipe and a bow shot both follow in time.
+		// The drink animation no longer needs excluding here; it returns above.
 		ThreeTickWeapon weapon = equippedBow();
-		if (weapon.isMeleeOpener() && animation != ThreeTickConstants.DRINK_ANIM)
+		if (weapon.isMeleeOpener())
 		{
+			lastAttackAnimTick = now;
 			lastOpenerTick = now;
 			lastOpenerWeapon = weapon;
 			lastBlowpipeTick = -1;
@@ -483,6 +686,30 @@ public class DelveStatsTracker
 		return weapon == null ? ThreeTickWeapon.OTHER : ThreeTickWeapon.fromItemId(weapon.getId());
 	}
 
+	/**
+	 * Watches for the larva-reach spot-anim on the player.
+	 *
+	 * Not gated on {@code current != null}: cheap either way, and there is no reason to miss it
+	 * outside deep delves.
+	 */
+	@Subscribe
+	public void onGraphicChanged(GraphicChanged event)
+	{
+		if (event.getActor() != client.getLocalPlayer())
+		{
+			return;
+		}
+
+		for (ActorSpotAnim spotAnim : event.getActor().getSpotAnims())
+		{
+			if (spotAnim.getId() == LARVA_REACH_GRAPHIC)
+			{
+				larvaGraphicTick = tick();
+				return;
+			}
+		}
+	}
+
 	/** Graphics objects near the player, the likeliest signal for falling rocks. */
 	@Subscribe
 	public void onGraphicsObjectCreated(GraphicsObjectCreated event)
@@ -521,6 +748,11 @@ public class DelveStatsTracker
 	 *
 	 * Live state (spot anims, animation, boss form, nearby NPCs) is read on the spot; only
 	 * projectiles and graphics need the short rolling buffer, since they precede the hit.
+	 *
+	 * Also triggers {@link DiscoveryLogger}'s passive capture, which is a strict superset of what
+	 * is gathered here -- varbits, sounds, every graphics object in the region rather than only
+	 * the ones near the player, and so on. This report stays as the quick human-readable summary;
+	 * the triggered file is the raw material for actually identifying the source.
 	 */
 	private void recordUnknown(int amount, int hitsplatType)
 	{
@@ -528,11 +760,16 @@ public class DelveStatsTracker
 		StringBuilder out = new StringBuilder();
 
 		PhaseSegment segment = current.currentSegment();
+		String phase = segment == null ? "?" : segment.getPhase().getColumn();
+
 		out.append("[unknown] delve=").append(current.getLevel())
 			.append(" tick=").append(now)
 			.append(" amount=").append(amount)
 			.append(" hitsplatType=").append(hitsplatType)
-			.append(" phase=").append(segment == null ? "?" : segment.getPhase().getColumn());
+			.append(" phase=").append(phase);
+
+		discoveryLogger.triggerBurst("delve=" + current.getLevel() + " tick=" + now
+			+ " amount=" + amount + " hitsplatType=" + hitsplatType + " phase=" + phase);
 
 		Player local = client.getLocalPlayer();
 		if (local != null)
@@ -604,14 +841,24 @@ public class DelveStatsTracker
 		}
 
 		int type = event.getHitsplat().getHitsplatType();
+		claimedProjectileId = -1;
 		DamageSource source = classify(type);
 
 		// One record per hitsplat: two projectiles in sequence are two separate events.
-		current.addDamage(tick(), source, amount, type);
+		current.addDamage(tick(), source, amount, type, claimedProjectileId);
 
 		if (source == DamageSource.UNATTRIBUTED)
 		{
 			recordUnknown(amount, type);
+		}
+		else if (amount >= HEAVY_HIT_THRESHOLD)
+		{
+			// Capture the context around anything big even when it was classified, because the
+			// classification is coarse: every boss projectile currently lands in one bucket, so a
+			// hit like this is exactly the one whose id is worth having on record.
+			discoveryLogger.triggerBurst("heavy delve=" + current.getLevel()
+				+ " tick=" + tick() + " amount=" + amount
+				+ " source=" + source.getColumn() + " projectileId=" + claimedProjectileId);
 		}
 	}
 
@@ -639,11 +886,19 @@ public class DelveStatsTracker
 			return DamageSource.SELF_DIVINE;
 		}
 
-		// Claim a projectile that was due to land this tick.
-		Integer pending = incomingProjectiles.get(now);
-		if (pending != null && pending > 0)
+		// A larva reaching the Doom: checked ahead of the projectile claim since 3426 is a
+		// validated, zero-exception signal, and should not lose out to a same-tick projectile
+		// landing by coincidence.
+		if (larvaGraphicTick == now)
 		{
-			incomingProjectiles.put(now, pending - 1);
+			return DamageSource.LARVA;
+		}
+
+		// Claim a projectile that was due to land this tick, remembering which one it was.
+		Deque<Integer> pending = incomingProjectiles.get(now);
+		if (pending != null && !pending.isEmpty())
+		{
+			claimedProjectileId = pending.poll();
 			return DamageSource.PROJECTILE;
 		}
 
@@ -681,6 +936,11 @@ public class DelveStatsTracker
 	public void onGameTick(GameTick event)
 	{
 		int now = tick();
+
+		if (ticksSinceLogin >= 0)
+		{
+			ticksSinceLogin++;
+		}
 
 		// Safety net: if the boss spawn was missed, do not lose the delve entirely.
 		if (pendingLevel >= 0 && now - pendingLevelTick >= PENDING_START_TIMEOUT_TICKS)

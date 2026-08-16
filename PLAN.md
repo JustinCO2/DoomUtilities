@@ -427,10 +427,15 @@ precisely, so no widget inspection is needed.
   pattern (graphic id → tick delay → check player tile) is ready for it once the id is known.
 - **Q2 — Special beam cannon.** Also never connected. The wiki says 99 damage at delve 6+, which
   is distinctive enough that magnitude alone may suffice, but a confirmed signal is better.
-- **Q3 — Larva reaching the Doom.** `dead=false` despawn is *contradicted* as a signal: 5
-  occurrences, only 1 followed by player damage. Either it also covers end-of-delve cleanup, or
-  the penalty is not a player hitsplat. Needs a run with deliberate leaks, watching whether a
-  "demonic charge" varbit increments instead.
+- **Q3 — Larva reaching the Doom. RESOLVED (2026-08-11).** Signal is player spot-anim **3426**,
+  same tick as the hitsplat. Confirmed from six hits auto-captured by `DiscoveryLogger`'s
+  passive-burst mechanism (see §9): every occurrence of 3426 on the player coincided with an
+  otherwise-unattributed hit, and every one of those hits carried 3426 -- zero exceptions in
+  either direction. The `dead=false` despawn theory from the original session was a red herring;
+  it does not reliably correlate. Also independently corroborated: each capture shows a
+  `HITSPLAT` type 17 (heal) landing on the Doom in the same window, matching the wiki's "heals it
+  and damages the player." Wired up in `DelveStatsTracker` as `DamageSource.LARVA`, checked ahead
+  of the projectile claim since it is the more specific signal.
 - **Q4 — Attack-style mapping.** Six projectile ids in two triads (2487/2488/2489,
   3378/3379/3380) but no mapping to magic / ranged / melee. Recording which prayer was active,
   or which impact spot-anim followed, should settle it.
