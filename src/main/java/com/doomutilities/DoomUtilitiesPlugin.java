@@ -1,5 +1,6 @@
 package com.doomutilities;
 
+import com.doomutilities.blert.BlertSyncService;
 import com.doomutilities.panel.DoomUtilitiesPanel;
 import com.doomutilities.panel.PanelIcon;
 import com.doomutilities.stats.DelveOutcome;
@@ -144,6 +145,9 @@ public class DoomUtilitiesPlugin extends Plugin
 	@Inject
 	private FadeTransitionHider fadeTransitionHider;
 
+	@Inject
+	private BlertSyncService blertSync;
+
 	private NavigationButton navigationButton;
 
 	private boolean discoveryRegistered;
@@ -193,6 +197,7 @@ public class DoomUtilitiesPlugin extends Plugin
 	@Override
 	protected void shutDown()
 	{
+		blertSync.cancel();
 		overlayManager.remove(overlay);
 		if (discoveryRegistered)
 		{
@@ -322,6 +327,15 @@ public class DoomUtilitiesPlugin extends Plugin
 	@Subscribe
 	public void onCommandExecuted(CommandExecuted event)
 	{
+		if ("doomsync".equalsIgnoreCase(event.getCommand()))
+		{
+			String[] args = event.getArguments();
+			boolean pool = args.length > 0 && "pool".equalsIgnoreCase(args[0].trim());
+			sendConsole(pool ? "Syncing your Blert runs and the comparison pool..." : "Syncing your Blert runs...");
+			blertSync.syncNow(localPlayerName(), pool, this::sendConsole);
+			return;
+		}
+
 		if (!"doomsound".equalsIgnoreCase(event.getCommand()))
 		{
 			return;
@@ -344,6 +358,12 @@ public class DoomUtilitiesPlugin extends Plugin
 		{
 			sendConsole("'" + args[0] + "' is not a sound id.");
 		}
+	}
+
+	private String localPlayerName()
+	{
+		Player local = client.getLocalPlayer();
+		return local == null || local.getName() == null ? "" : Text.sanitize(local.getName());
 	}
 
 	private void sendConsole(String message)
@@ -789,6 +809,7 @@ public class DoomUtilitiesPlugin extends Plugin
 		{
 			delveStats.finishCurrentIfAny();
 			flushDelveStats(true);
+			blertSync.scheduleAfterRun(localPlayerName(), this::sendConsole);
 		}
 		wasInDelveRegion = inRegion;
 

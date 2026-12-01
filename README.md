@@ -60,6 +60,20 @@ That compiles and launches RuneLite with the plugin loaded. From IntelliJ: open 
 (not its parent), then run `runClient` under Gradle → Tasks → application, or the `main` method
 in [`DoomUtilitiesPluginTest`](src/test/java/com/doomutilities/DoomUtilitiesPluginTest.java).
 
+### Launch shortcut
+
+`launch.sh` (macOS / Linux) and `launch.bat` (Windows) run the same `runClient` task with a
+RuneLite profile:
+
+```bash
+./launch.sh "Doom"        # macOS / Linux
+launch.bat Doom           # Windows
+```
+
+With no name they use the `RUNELITE_PROFILE` environment variable, or RuneLite's last profile.
+On Windows, right-click `launch.bat` → Send to → Desktop (create shortcut), then add the profile
+name after `launch.bat` in the shortcut's Target box.
+
 ### Jagex accounts
 
 The dev client cannot use the normal login, so credentials have to be handed to it:
@@ -116,6 +130,25 @@ Total time is the headline metric, not fight time: downtime is a real and contro
 Detects the blowpipe-swap trick (`opener → blowpipe → bow`, closing within 5 ticks) and scores
 it against the opener's own speed — a 3t off a 5t twisted bow or scythe banks two ticks, off a
 4t scorching bow only one. Optional sound cues for a clean 3t and for a mistimed one.
+
+### Blert sync
+
+Your Doom runs on [Blert](https://blert.io) are far more complete than what this plugin records
+on its own, so the plugin can keep a local copy of them:
+
+- After you leave the delve, it waits (2 minutes by default, so Blert can finish the run) and
+  then downloads any new runs into `.runelite/doom-utilities/blert/`. Only deep delves (9+) and
+  finished runs are saved, and nothing is downloaded twice.
+- `::doomsync` syncs now. `::doomsync pool` also downloads public solo runs that reached
+  delve 40 (configurable) to compare against. The first pool sync can take a while.
+- If **doom-pace folder** is set, each sync then runs
+  [doom-pace](https://github.com/JustinCO2/doom-pace) on the same folder, which writes
+  `summaries/index.json`, `summaries/runs/<run>.json`, `summaries/targets.json` and
+  `summaries/report.md`. Its output goes to `blert/doompace.log`.
+
+The folder layout is the same as doom-pace's own cache, so you can also run doom-pace by hand
+with `--cache <that folder>`. Your runs need to be recorded with the Blert plugin under the
+username set in **Blert username** (or your character's name if that is empty).
 
 ## Config
 

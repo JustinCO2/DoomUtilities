@@ -1,0 +1,2 @@
+launch.bat text eol=crlf
+launch.sh text eol=lf

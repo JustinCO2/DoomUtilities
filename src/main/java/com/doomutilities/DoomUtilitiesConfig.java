@@ -35,6 +35,13 @@ public interface DoomUtilitiesConfig extends Config
 	String qualityOfLifeSection = "qualityOfLifeSection";
 
 	@ConfigSection(
+		name = "Blert",
+		description = "Download your Doom runs from Blert and analyse them with doom-pace",
+		position = 3
+	)
+	String blertSection = "blertSection";
+
+	@ConfigSection(
 		name = "Advanced",
 		description = "Overrides and diagnostics",
 		position = 90,
@@ -294,6 +301,101 @@ public interface DoomUtilitiesConfig extends Config
 	default boolean autoCaptureUnknownDamage()
 	{
 		return true;
+	}
+
+	// ------------------------------------------------------------------ blert
+
+	@ConfigItem(
+		position = 0,
+		keyName = "blertSyncEnabled",
+		name = "Sync runs from Blert",
+		description = "After you leave the delve, download your new Doom runs from Blert into "
+			+ ".runelite/doom-utilities/blert. Use ::doomsync to sync now, or ::doomsync pool to "
+			+ "also download fast public runs to compare against",
+		section = blertSection
+	)
+	default boolean blertSyncEnabled()
+	{
+		return true;
+	}
+
+	@ConfigItem(
+		position = 1,
+		keyName = "blertUsername",
+		name = "Blert username",
+		description = "The name your runs are recorded under on Blert. Leave empty to use the "
+			+ "logged in character's name",
+		section = blertSection
+	)
+	default String blertUsername()
+	{
+		return "";
+	}
+
+	@Range(min = 0, max = 1800)
+	@Units(Units.SECONDS)
+	@ConfigItem(
+		position = 2,
+		keyName = "blertSyncDelaySeconds",
+		name = "Sync delay",
+		description = "How long to wait after leaving the delve before syncing, so Blert has "
+			+ "finished processing the run",
+		section = blertSection
+	)
+	default int blertSyncDelaySeconds()
+	{
+		return 120;
+	}
+
+	@Range(min = 9, max = 1000)
+	@ConfigItem(
+		position = 3,
+		keyName = "blertPoolMinDelve",
+		name = "Pool: minimum delve",
+		description = "::doomsync pool downloads public solo runs that completed at least this delve",
+		section = blertSection
+	)
+	default int blertPoolMinDelve()
+	{
+		return 40;
+	}
+
+	@Range(min = 1, max = 2000)
+	@ConfigItem(
+		position = 4,
+		keyName = "blertPoolMaxRuns",
+		name = "Pool: maximum runs",
+		description = "::doomsync pool downloads at most this many public runs, newest first",
+		section = blertSection
+	)
+	default int blertPoolMaxRuns()
+	{
+		return 200;
+	}
+
+	@ConfigItem(
+		position = 5,
+		keyName = "doompacePath",
+		name = "doom-pace folder",
+		description = "Folder you cloned doom-pace into. When set, each sync runs its analysis and "
+			+ "writes summaries to .runelite/doom-utilities/blert/summaries",
+		section = blertSection
+	)
+	default String doompacePath()
+	{
+		return "";
+	}
+
+	@ConfigItem(
+		position = 6,
+		keyName = "pythonCommand",
+		name = "Python command",
+		description = "How to start Python 3.10+, e.g. python, python3 or py",
+		section = blertSection
+	)
+	default String pythonCommand()
+	{
+		return "python";
 	}
 
 	enum RenderStyle
